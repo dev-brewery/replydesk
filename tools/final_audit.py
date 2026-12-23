@@ -7,8 +7,10 @@
    patterns (`.privacy-patterns` if present locally, else
    `.privacy-patterns.example`; one case-insensitive regex per line,
    `#` comments stripped), then the same patterns are scanned across
-   the full git history (`git grep` over `git rev-list --all`). Any
-   hit — working tree or history — exits non-zero (A10).
+   the full git history (`git grep` over `git rev-list --all`). The
+   pattern file in use is left out of both scans, since it always
+   matches itself; every other tracked file is scanned. Any hit —
+   working tree or history — exits non-zero (A10).
 3. Prints a one-page MUST checklist summary (D1-D6, A1-A11, B1), reading
    status markers from IMPLEMENTATIONPLAN.md tracker rows where
    parseable, else listed as manual-check.
@@ -87,11 +89,18 @@ def scan_text(patterns: list[str], text: str) -> list[str]:
             if re.search(p, text, re.IGNORECASE | re.MULTILINE)]
 
 
-def scan_files(patterns: list[str], files: list[Path], repo: Path = REPO
-               ) -> dict[Path, list[str]]:
+def select_pattern_file(repo: Path = REPO) -> Path:
+    """Repo-relative path of the pattern file in use: real, else example."""
+    local = Path(".privacy-patterns")
+    return local if (repo / local).exists() else Path(".privacy-patterns.example")
+
+
+def scan_files(patterns: list[str], files: list[Path], repo: Path = REPO,
+               pattern_file: Path | None = None) -> dict[Path, list[str]]:
+    """Scan the working tree, leaving out only `pattern_file` (repo-relative)."""
     hits: dict[Path, list[str]] = {}
     for f in files:
-        if f.name in EXCLUDED:
+        if f == pattern_file:
             continue
         try:
             text = (repo / f).read_text(encoding="utf-8")
@@ -103,9 +112,10 @@ def scan_files(patterns: list[str], files: list[Path], repo: Path = REPO
     return hits
 
 
-def scan_history(patterns: list[str], repo: Path = REPO) -> dict[str, list[str]]:
+def scan_history(patterns: list[str], repo: Path = REPO,
+                 pattern_file: Path | None = None) -> dict[str, list[str]]:
     """Scan every commit's tree AND commit message for pattern hits
-    (A10 history leg).
+    (A10 history leg), leaving out only `pattern_file` (repo-relative).
 
     Returns {short-rev: [pattern, ...]}. Line contents are never
     reported — only which pattern hit in which commit.
@@ -116,13 +126,16 @@ def scan_history(patterns: list[str], repo: Path = REPO) -> dict[str, list[str]]
         ["git", "-C", str(repo), "rev-list", "--all"],
         capture_output=True, check=True,
     ).stdout
+    pathspec = ["--", "."]
+    if pattern_file is not None:
+        pathspec.append(f":(top,exclude,literal){pattern_file.as_posix()}")
     hits: dict[str, list[str]] = {}
     for rev in revs.split():
         short = rev.decode()[:12]
         for pat in patterns:
             proc = subprocess.run(
                 ["git", "-C", str(repo), "grep", "-I", "-E", "-i",
-                 "-e", pat, rev],
+                 "-e", pat, rev, *pathspec],
                 capture_output=True,
             )
             if proc.returncode == 0:
@@ -196,11 +209,10 @@ def main() -> int:
             print("FAIL: suite did not pass in fresh-clone export")
 
     # 2. privacy scan
-    local = REPO / ".privacy-patterns"
-    pattern_file = local if local.exists() else REPO / ".privacy-patterns.example"
-    patterns = load_patterns(pattern_file)
+    pattern_file = select_pattern_file()
+    patterns = load_patterns(REPO / pattern_file)
     print(f"[privacy scan] {len(patterns)} patterns from {pattern_file.name}")
-    hits = scan_files(patterns, files)
+    hits = scan_files(patterns, files, pattern_file=pattern_file)
     if hits:
         fail = True
         print("FAIL: privacy pattern hits:")
@@ -211,7 +223,7 @@ def main() -> int:
         print("[privacy scan] clean")
 
     # 2b. git-history scan (same patterns across all commits)
-    hhits = scan_history(patterns)
+    hhits = scan_history(patterns, pattern_file=pattern_file)
     if hhits:
         fail = True
         print("FAIL: privacy pattern hits in git history:")

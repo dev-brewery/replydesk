@@ -94,5 +94,84 @@ class TestHistoryScan(unittest.TestCase):
         self.assertEqual(len(hits), 1)
 
 
+class TestPatternFileInUse(unittest.TestCase):
+    """The pattern file in use never flags itself; every other file counts."""
+
+    EXAMPLE = Path(".privacy-patterns.example")
+    REAL = Path(".privacy-patterns")
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.git("init", "-q")
+        # The shipped example file, read at runtime so its patterns are
+        # never spelled out in this (tracked, scanned) test file.
+        self.commit(str(self.EXAMPLE), (final_audit.REPO / self.EXAMPLE)
+                    .read_text(encoding="utf-8"))
+
+    def git(self, *args):
+        identity = ["-c", "user.name=test", "-c",
+                    "user.email=test@example.invalid"]
+        subprocess.run(["git", "-C", str(self.dir), *identity, *args],
+                       check=True, capture_output=True)
+
+    def commit(self, name: str, text: str):
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        self.git("add", "-f", name)
+        self.git("commit", "-q", "-m", "synthetic commit")
+
+    def scan(self):
+        """Both scans with the pattern file main() would pick."""
+        used = final_audit.select_pattern_file(self.dir)
+        pats = final_audit.load_patterns(self.dir / used)
+        self.assertTrue(pats)
+        files = final_audit.tracked_files(self.dir)
+        return (final_audit.scan_files(pats, files, self.dir, used),
+                final_audit.scan_history(pats, self.dir, used))
+
+    def example_literal(self) -> str:
+        """A shipped example pattern that is plain text, so matches itself."""
+        pats = final_audit.load_patterns(self.dir / self.EXAMPLE)
+        return next(p for p in pats if p.replace("-", "").isalpha())
+
+    def test_fresh_clone_example_file_is_clean(self):
+        self.assertEqual(final_audit.select_pattern_file(self.dir),
+                         self.EXAMPLE)
+        self.assertEqual(self.scan(), ({}, {}))
+
+    def test_example_in_use_still_catches_other_files(self):
+        lit = self.example_literal()
+        # Same basename in a subdirectory, and .env, are not the file in use.
+        planted = ["leak.md", "sub/.privacy-patterns.example", ".env"]
+        for name in planted:
+            self.commit(name, f"see {lit} here\n")
+        tree, history = self.scan()
+        self.assertEqual(set(tree), {Path(n) for n in planted})
+        self.assertEqual(len(history), len(planted))
+
+    def test_leak_deleted_from_tree_still_caught_in_history(self):
+        self.commit("leak.md", f"see {self.example_literal()} here\n")
+        self.git("rm", "-q", "leak.md")
+        self.git("commit", "-q", "-m", "remove file")
+        tree, history = self.scan()
+        self.assertEqual(tree, {})
+        self.assertEqual(len(history), 1)
+
+    def test_real_file_in_use_is_left_out_of_both_scans(self):
+        self.commit(str(self.REAL), "planted-pattern\n")
+        self.assertEqual(final_audit.select_pattern_file(self.dir), self.REAL)
+        self.assertEqual(self.scan(), ({}, {}))
+
+    def test_real_pattern_in_example_file_is_caught(self):
+        self.commit(str(self.REAL), "planted-pattern\n")
+        self.commit(str(self.EXAMPLE), "planted-pattern\n")
+        tree, history = self.scan()
+        self.assertEqual(set(tree), {self.EXAMPLE})
+        self.assertEqual(len(history), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
