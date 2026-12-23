@@ -7,6 +7,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -164,6 +165,58 @@ class TestPatternFileInUse(unittest.TestCase):
         self.commit(str(self.REAL), "planted-pattern\n")
         self.assertEqual(final_audit.select_pattern_file(self.dir), self.REAL)
         self.assertEqual(self.scan(), ({}, {}))
+        # The scans skip it, so the path check has to report it.
+        tracked, revs = self.leaks()
+        self.assertEqual(tracked, [self.REAL])
+        self.assertEqual(len(revs), 1)
+
+    def leaks(self):
+        return final_audit.real_pattern_file_leaks(
+            final_audit.tracked_files(self.dir), self.dir)
+
+    def test_local_only_real_file_is_not_a_leak(self):
+        (self.dir / self.REAL).write_text("planted-pattern\n", encoding="utf-8")
+        self.assertEqual(self.leaks(), ([], []))
+
+    def test_untracked_real_file_still_caught_in_history(self):
+        self.commit(str(self.REAL), "planted-pattern\n")
+        self.git("rm", "-q", "--cached", str(self.REAL))
+        self.git("commit", "-q", "-m", "untrack file")
+        tracked, revs = self.leaks()
+        self.assertEqual(tracked, [])
+        self.assertEqual(len(revs), 1)
+
+    def test_real_file_added_by_merge_commit_is_caught(self):
+        self.git("checkout", "-q", "-b", "side")
+        self.commit("side.md", "ok\n")
+        self.git("checkout", "-q", "-")
+        self.commit("main.md", "ok\n")
+        self.git("merge", "-q", "--no-commit", "--no-ff", "side")
+        self.commit(str(self.REAL), "planted-pattern\n")
+        self.git("rm", "-q", "--cached", str(self.REAL))
+        self.git("commit", "-q", "-m", "untrack file")
+        tracked, revs = self.leaks()
+        self.assertEqual(tracked, [])
+        self.assertEqual(len(revs), 1)
+
+    def test_real_file_in_subdirectory_is_caught(self):
+        self.commit("sub/.privacy-patterns", "planted-pattern\n")
+        tracked, revs = self.leaks()
+        self.assertEqual(tracked, [Path("sub/.privacy-patterns")])
+        self.assertEqual(len(revs), 1)
+
+    def test_main_fails_only_when_real_file_was_committed(self):
+        for leaks, code in ((([], []), 0), (([self.REAL], []), 1),
+                            (([], ["abc123"]), 1)):
+            with self.subTest(leaks=leaks), \
+                    mock.patch.multiple(
+                        final_audit,
+                        tracked_files=mock.Mock(return_value=[]),
+                        run_suite=mock.Mock(return_value=0),
+                        scan_history=mock.Mock(return_value={}),
+                        real_pattern_file_leaks=mock.Mock(return_value=leaks),
+                    ), mock.patch("builtins.print"):
+                self.assertEqual(final_audit.main(), code)
 
     def test_real_pattern_in_example_file_is_caught(self):
         self.commit(str(self.REAL), "planted-pattern\n")

@@ -9,8 +9,10 @@
    `#` comments stripped), then the same patterns are scanned across
    the full git history (`git grep` over `git rev-list --all`). The
    pattern file in use is left out of both scans, since it always
-   matches itself; every other tracked file is scanned. Any hit —
-   working tree or history — exits non-zero (A10).
+   matches itself; every other tracked file is scanned. Because of
+   that, a real `.privacy-patterns` that is tracked, or was in any
+   commit, is reported by path instead. Any hit — working tree or
+   history — exits non-zero (A10).
 3. Prints a one-page MUST checklist summary (D1-D6, A1-A11, B1), reading
    status markers from IMPLEMENTATIONPLAN.md tracker rows where
    parseable, else listed as manual-check.
@@ -152,6 +154,25 @@ def scan_history(patterns: list[str], repo: Path = REPO,
     return hits
 
 
+def real_pattern_file_leaks(files: list[Path], repo: Path = REPO
+                            ) -> tuple[list[Path], list[str]]:
+    """Where a real `.privacy-patterns` was committed, at any depth.
+
+    It holds the real values and must stay local, but the scans leave out
+    the file in use, so its presence is checked by path. Returns (tracked
+    paths, short revs of commits that added or changed it).
+    """
+    tracked = [f for f in files if f.name == ".privacy-patterns"]
+    # -m and --full-history: also see files brought in by merge commits.
+    out = subprocess.run(
+        ["git", "-C", str(repo), "log", "--all", "--full-history", "-m",
+         "--diff-filter=ACMRT", "--format=%H", "--",
+         ":(top,glob)**/.privacy-patterns"],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    return tracked, sorted({rev[:12] for rev in out.split()})
+
+
 def tracker_statuses(plan_text: str) -> dict[str, str]:
     """Parse tracker rows: task id in first cell, status mark in a cell."""
     statuses = {}
@@ -232,6 +253,18 @@ def main() -> int:
                 print(f"  {rev}: /{p}/")
     else:
         print("[history scan] clean")
+
+    # 2c. the real pattern file itself must never be committed
+    tracked, revs = real_pattern_file_leaks(files)
+    if tracked or revs:
+        fail = True
+        print("FAIL: real .privacy-patterns committed (keep it local):")
+        for f in tracked:
+            print(f"  tracked: {f}")
+        for rev in revs:
+            print(f"  in commit: {rev}")
+    else:
+        print("[pattern file] never committed")
 
     # 3. checklist summary
     print(checklist_summary(REPO / "IMPLEMENTATIONPLAN.md"))
